@@ -1,0 +1,125 @@
+
+-- RETIRED: this draft lacks the RPC contract required by the backend.
+-- The canonical replacement is 202611030003_canonical_fulfilment_workflow.sql.
+BEGIN;
+
+-- Fail rather than silently modifying an incompatible schema.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = 'public'
+          AND table_name = 'fulfillment_records'
+          AND column_name = 'id'
+          AND data_type = 'uuid'
+    ) THEN
+        RAISE EXCEPTION
+            'Expected public.fulfillment_records.id to be UUID.';
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = 'public'
+          AND table_name = 'fulfillment_records'
+          AND column_name = 'relief_request_id'
+          AND data_type = 'uuid'
+    ) THEN
+        RAISE EXCEPTION
+            'Expected public.fulfillment_records.relief_request_id to be UUID.';
+    END IF;
+END;
+$$;
+
+-- Keep existing records, IDs, evidence URLs, and verified values.
+-- Nullable planning fields allow legacy records to remain intact.
+ALTER TABLE public.fulfillment_records
+    ADD COLUMN IF NOT EXISTS planned_quantity numeric(14,3),
+    ADD COLUMN IF NOT EXISTS unit text,
+    ADD COLUMN IF NOT EXISTS estimated_cost_inr numeric(14,2),
+    ADD COLUMN IF NOT EXISTS fulfilment_status text
+        NOT NULL DEFAULT 'planned',
+    ADD COLUMN IF NOT EXISTS updated_at timestamptz
+        NOT NULL DEFAULT now();
+
+ALTER TABLE public.fulfillment_records
+    ADD CONSTRAINT fulfillment_records_planned_quantity_check
+        CHECK (planned_quantity IS NULL OR planned_quantity > 0),
+    ADD CONSTRAINT fulfillment_records_unit_check
+        CHECK (unit IS NULL OR length(btrim(unit)) > 0),
+    ADD CONSTRAINT fulfillment_records_estimated_cost_check
+        CHECK (estimated_cost_inr IS NULL OR estimated_cost_inr >= 0),
+    ADD CONSTRAINT fulfillment_records_status_check
+        CHECK (fulfilment_status IN (
+            'planned', 'in_progress', 'partially_delivered', 'completed'
+        ));
+
+-- One delivery submission is a separate immutable event.
+CREATE TABLE public.fulfillment_deliveries (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    fulfillment_record_id uuid NOT NULL
+        REFERENCES public.fulfillment_records(id) ON DELETE RESTRICT,
+    supersedes_delivery_id uuid
+        REFERENCES public.fulfillment_deliveries(id) ON DELETE RESTRICT,
+    assistance_delivered text NOT NULL
+        CHECK (length(btrim(assistance_delivered)) > 0),
+    quantity numeric(14,3) NOT NULL CHECK (quantity > 0),
+    unit text NOT NULL CHECK (length(btrim(unit)) > 0),
+    delivered_at timestamptz NOT NULL,
+    actual_cost_inr numeric(14,2)
+        CHECK (actual_cost_inr IS NULL OR actual_cost_inr >= 0),
+    notes text,
+    evidence_reference text,
+    recorded_by uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
+    status text NOT NULL DEFAULT 'pending_verification'
+        CHECK (status IN ('pending_verification', 'verified', 'disputed')),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT fulfillment_delivery_one_correction
+        UNIQUE (supersedes_delivery_id)
+);
+
+CREATE INDEX fulfillment_deliveries_record_status_idx
+    ON public.fulfillment_deliveries
+       (fulfillment_record_id, status, delivered_at DESC);
+
+-- Append-only decision history: one initial decision per submission.
+CREATE TABLE public.fulfillment_delivery_verifications (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    delivery_id uuid NOT NULL
+        REFERENCES public.fulfillment_deliveries(id) ON DELETE RESTRICT,
+    decision text NOT NULL CHECK (decision IN ('verified', 'disputed')),
+    verifier_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
+    notes text,
+    evidence_reviewed text,
+    decided_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT fulfillment_verification_dispute_reason_check
+        CHECK (
+            decision <> 'disputed'
+            OR (notes IS NOT NULL AND length(btrim(notes)) > 0)
+        ),
+    CONSTRAINT fulfillment_one_initial_verification
+        UNIQUE (delivery_id)
+);
+
+CREATE INDEX fulfillment_verifications_decided_at_idx
+    ON public.fulfillment_delivery_verifications (decided_at DESC);
+
+-- Do not expose direct writes to anonymous/authenticated clients.
+-- The backend uses the service-role credential, which bypasses RLS.
+ALTER TABLE public.fulfillment_deliveries ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.fulfillment_delivery_verifications ENABLE ROW LEVEL SECURITY;
+
+REVOKE ALL ON TABLE
+    public.fulfillment_deliveries,
+    public.fulfillment_delivery_verifications
+FROM PUBLIC, anon, authenticated, service_role;
+
+GRANT SELECT, INSERT, UPDATE ON TABLE
+    public.fulfillment_deliveries,
+    public.fulfillment_delivery_verifications
+TO service_role;
+
+NOTIFY pgrst, 'reload schema';
+
+COMMIT;
