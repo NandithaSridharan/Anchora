@@ -53,3 +53,4 @@ Thumbs.db
 
 # Supabase temporary files
 supabase/.temp/SECURITY-REVIEW.md
+services/ai-api/migrations/retired/
